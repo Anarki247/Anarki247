@@ -222,7 +222,9 @@ def github():
         if repo == "Syngnat/GoNavi" and num == 1802 and approved(path):
             entry["review"] = True
         prs.append(entry)
-    return dict(created_at=created_at, repos=repos, commits=sum(by_repo.values()),
+    # The public display name is optional. Continue querying and linking by login.
+    display_name = (profile.get("name") or "").strip() or USER
+    return dict(display_name=display_name, created_at=created_at, repos=repos, commits=sum(by_repo.values()),
                 by_repo=dict(by_repo), issues=issues, prs=prs)
 
 
@@ -463,7 +465,7 @@ def make_card(name,title,base,accent,primary,subtitle,values):
         a.append(line(19,16,pricon,'#fff',1.32,1.9))
     else:
         a.append(f'<path transform="translate(19 17) scale(1.04)" fill="white" d="{LOGOS[title]}"/>')
-    a+= [text(54,36,title,17,630,spacing=-.25),text(18,104,primary,32 if name=='github' else 44,700,spacing=-1.2),
+    a+= [text(54,36,title,17,630,spacing=-.25),hero_text(name, primary),
           text(20,132,subtitle,14.2,520,"#eceef8")]
     for x,(ico,v,label) in zip([19,131,234],values):
         color=('#bd98ff' if label=='Merged' else '#68d8a6' if label=='Open' else accent)
@@ -663,6 +665,17 @@ ACCENTS = ("#c8abff", "#ffce9b", "#90dbff")
 TINTS = ("#382d59", "#48283b", "#183b59")
 
 
+def hero_text(name, primary):
+    if name != "github":
+        return text(18,104,primary,44,700,spacing=-1.2)
+    # Retain the full display name in the SVG title and alt text.
+    visible = crop(primary, 21)
+    units = sum(1 if unicodedata.east_asian_width(c) in "WFA" or c in "WM" else
+                .77 if c.isupper() else .60 for c in visible)
+    size = min(32, round(252 / max(1, units), 1))
+    return text(18,104,visible,size,700,spacing=-1.2 if size==32 else -.5)
+
+
 def embedded(source, prefix, x, y, width, height):
     """Scope gradient and clipping IDs in a nested viewBox."""
     art = re.sub(r"<title>.*?</title>", "", source, flags=re.S)
@@ -789,7 +802,7 @@ def render(sid, day, gh, stats, steam, items):
     label = sole+" stars" if stats["merged_projects"]==1 and len(sole)<=7 else "Repo stars"
     sub = ("PR" if len(prs)==1 else "PRs")+" across "+count_text(stats["projects"],"project")
     cards = [
-        make_card("github", "GitHub", "#141426", "#d1afff", USER, f"Member since {joined}", [
+        make_card("github", "GitHub", "#141426", "#d1afff", clean(gh.get("display_name") or "") or USER, f"Member since {joined}", [
             (ICONS["Commits"], f"{gh['commits']:,}", "Commits"),
             (repoicon,stats["repos"],"Repo" if stats["repos"]==1 else "Repos"),
             (ICONS["Stars"], f"{stats['stars']:,}", "Stars")]),
