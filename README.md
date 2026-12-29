@@ -1,5 +1,5 @@
 ## Hi there 👋
-[![Anurag's GitHub stats](https://github-stats-extended.vercel.app/api?username=anuraghazra)](https://github.com/stats-organization/github-stats-extended)
+[![Anurag's GitHub stats](https://github-stats-extended.vercel.app/api?username=Anarki247)](https://github.com/stats-organization/github-stats-extended)
 <!--
 **Anarki247/Anarki247** is a ✨ _special_ ✨ repository because its `README.md` (this file) appears on your GitHub profile.
 
