@@ -574,10 +574,78 @@ def pull_row(pr, index, group_size):
     return svg(full, art, 420, 87)
 
 
+def add_game_icons(items):
+    """Fetch public Steam community icons once per game. No API key goes to a CDN."""
+    from base64 import b64encode
+    from http.client import HTTPException
+
+    ids = sorted({row["game"] for row in items.values()})
+    games = {}
+    client = build_opener(NoRedirect)
+    headers = {"User-Agent": USER + "-profile/1.0"}
+    # Icon delivery is optional. Limit its total time even if a CDN is unreachable.
+    stop_at = time.monotonic() + 40
+
+    def public_read(url, limit):
+        remaining = stop_at - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        with client.open(Request(url, headers=headers), timeout=min(6, remaining)) as result:
+            payload = result.read(limit + 1)
+            if len(payload) > limit:
+                raise ValueError
+            return payload
+
+    for pos in range(0, len(ids), 30):
+        group = ids[pos:pos + 30]
+        request = {"ids": [{"appid": appid} for appid in group],
+                   "context": {"country_code": "US", "language": "english"},
+                   "data_request": {"include_assets": True}}
+        url = STEAM + "/IStoreBrowseService/GetItems/v1/?" + urlencode(
+            {"input_json": json.dumps(request, separators=(",", ":"))})
+        try:
+            results = json.loads(public_read(url, 1_500_000))["response"]["store_items"]
+            if not isinstance(results, list):
+                continue
+        except (OSError, ValueError, KeyError, TypeError, HTTPException):
+            continue
+        for row in results:
+            if not isinstance(row, dict):
+                continue
+            appid = row.get("appid")
+            if type(appid) is not int or appid not in group or appid in games:
+                continue
+            extra = games[appid] = {}
+            if appid not in games_info and isinstance(row.get("name"), str):
+                extra["game_name"] = clean(row["name"])
+            assets = row.get("assets")
+            icon = assets.get("community_icon") if isinstance(assets, dict) else None
+            if not isinstance(icon, str) or not re.fullmatch(r"[A-Fa-f0-9]{40}", icon):
+                continue
+            for prefix in ("https://shared.fastly.steamstatic.com/community_assets/images/apps/",
+                           "https://cdn.cloudflare.steamstatic.com/steamcommunity/public/images/apps/"):
+                try:
+                    jpeg = public_read(f"{prefix}{appid}/{icon}.jpg", 32768)
+                    if jpeg.startswith(b"\xff\xd8\xff") and jpeg.endswith(b"\xff\xd9"):
+                        extra["game_jpg"] = b64encode(jpeg).decode("ascii")
+                        break
+                except (OSError, ValueError, HTTPException):
+                    continue
+    for row in items.values():
+        row.update(games.get(row["game"], {}))
+    return sum("game_jpg" in extra for extra in games.values())
+
+
 def steam_row(i, item, maximum):
     default = (f"Steam App {item['game']}", "#235786", "#102a41", "#89dbef",
                '<circle cx="18" cy="18" r="11" fill="url(#emblem)"/>')
     game, top, bottom, tone, glyph = games_info.get(item["game"], default)
+    if item.get("game_name"):
+        game = crop(item["game_name"], 40)
+    if item.get("game_jpg"):
+        glyph = ('<clipPath id="gameIcon"><rect width="36" height="36" rx="8"/></clipPath>'
+                 '<image width="36" height="36" clip-path="url(#gameIcon)" '
+                 f'href="data:image/jpeg;base64,{item["game_jpg"]}"/>')
     title = clean(item["title"])
     display = crop(SHORT.get(title, re.sub(r"^\[ank\]\s*", "", title, flags=re.I)), 29)
     amount = item["active"]
@@ -761,6 +829,7 @@ def run():
     gh = github()
     stats = totals(gh)
     steam, items = workshop(sid)
+    icon_count = add_game_icons(items)
     hist[today] = {"github": stats, "steam": steam}
     body, assets = render(sid, today, gh, stats, steam, items)
     updated = replace_section(readme, body)
@@ -768,7 +837,7 @@ def run():
     mode = "准备发布，请确认最后的推送步骤成功" if publish else "仅预览，本次不会改动主页"
     summary = f"""## {mode}
 
-{today} (UTC+8) · 本次生成 {len(assets)} 个 SVG 文件
+{today} (UTC+8) · 本次生成 {len(assets)} 个 SVG 文件，已获取 {icon_count}/{steam['games']} 款游戏的 Steam 图标
 
 | 卡片 | 公开统计 |
 | --- | --- |
