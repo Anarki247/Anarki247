@@ -1,4 +1,4 @@
-## Hi there 👋
+## Hi, I'm Anarki 👋
 
 <!-- profile:daily:start -->
 <div align="center"><details><summary><a id="daily-overview"><img src="./profile/cards/overview.svg" width="93%" align="middle" alt="GitHub · Anarki247 Member since Sep 2021 · Commits 9, Repo 1, Stars 0 · External PRs · 5 PRs across 5 projects · Merged 2, Open 3, Repo stars 2,204 · Steam Workshop · 38,035 Active subscriptions · Lifetime subs 79,284, Favorites 4,726, Views 108,280"></a></summary>
