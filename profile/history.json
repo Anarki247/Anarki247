@@ -25,24 +25,24 @@
   "2026-12-30": {
     "github": {
       "closed": 0,
-      "commits": 14,
+      "commits": 17,
       "issues": 11,
-      "merged": 3,
-      "merged_project_stars": 4227,
-      "merged_projects": 3,
-      "open": 8,
+      "merged": 5,
+      "merged_project_stars": 5425,
+      "merged_projects": 5,
+      "open": 6,
       "projects": 11,
       "prs": 11,
       "repos": 2,
       "stars": 0
     },
     "steam": {
-      "active": 38046,
+      "active": 38053,
       "favorites": 4726,
       "games": 5,
       "items": 21,
-      "lifetime": 79299,
-      "views": 108297
+      "lifetime": 79312,
+      "views": 108309
     }
   }
 }
