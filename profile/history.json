@@ -44,5 +44,28 @@
       "lifetime": 79312,
       "views": 108309
     }
+  },
+  "2026-12-31": {
+    "github": {
+      "closed": 0,
+      "commits": 19,
+      "issues": 11,
+      "merged": 7,
+      "merged_project_stars": 7988,
+      "merged_projects": 7,
+      "open": 4,
+      "projects": 11,
+      "prs": 11,
+      "repos": 2,
+      "stars": 0
+    },
+    "steam": {
+      "active": 38075,
+      "favorites": 4728,
+      "games": 5,
+      "items": 21,
+      "lifetime": 79357,
+      "views": 108339
+    }
   }
 }
