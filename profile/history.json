@@ -70,8 +70,11 @@
   },
   "2027-01-01": {
     "github": {
+      "accepted_project_stars": 12898,
+      "accepted_projects": 9,
+      "adopted": 1,
       "closed": 1,
-      "commits": 21,
+      "commits": 23,
       "issues": 15,
       "merged": 8,
       "merged_project_stars": 10183,
@@ -83,11 +86,11 @@
       "stars": 0
     },
     "steam": {
-      "active": 38072,
+      "active": 38073,
       "favorites": 4729,
       "games": 5,
       "items": 21,
-      "lifetime": 79375,
+      "lifetime": 79376,
       "views": 108359
     }
   }
