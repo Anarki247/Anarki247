@@ -60,6 +60,139 @@ def number(n):
     raise Problem("统计字段为空或格式有误")
 
 
+def _patch(files):
+    # Require a complete, single page of text changes. Never equate two missing
+    # patches (binary files, large diffs) or match a subset of a larger commit.
+    if not isinstance(files, list) or not 0 < len(files) < 100:
+        return None
+    changes = {}
+    for file in files:
+        name, patch = file["filename"], file.get("patch")
+        if (not name or name in changes or not patch or not patch.startswith("@@ ")
+                or not re.fullmatch("[0-9a-f]{40}", file["sha"])
+                or file["status"] not in ("added", "removed", "modified", "renamed")
+                or (file["status"] == "renamed" and not file.get("previous_filename"))):
+            return None
+        lines = patch.split("\n")
+        added = sum(line.startswith("+") for line in lines)
+        removed = sum(line.startswith("-") for line in lines)
+        if added + removed == 0 or (added, removed) != (file["additions"], file["deletions"]):
+            return None
+        changes[name] = (file.get("previous_filename"), file["status"], file["sha"], patch)
+    return changes
+
+
+class _Adoptions:
+    """Optional evidence only. Keep the GitHub state even on a verified match."""
+
+    def __init__(self, get, profile):
+        self.get = get
+        self.login = profile["login"]
+        self.user_id = profile.get("id")
+        self.remaining = 24
+        self.commits = {}
+        self.patches = {}
+        self.listed = {}
+        self.used = set()
+
+    def _read(self, path, **params):
+        if not self.remaining:
+            raise Problem("Adoption lookup budget exhausted.")
+        self.remaining -= 1
+        return self.get(path, per_page=100, **params)
+
+    def _author(self, record):
+        author = record.get("author") or {}
+        return (author.get("id") == self.user_id
+                and author.get("login", "").casefold() == self.login.casefold())
+
+    def _listed(self, repo):
+        # Only spend requests on the contributor list after a full patch match.
+        if repo not in self.listed:
+            for page in range(1, 6):
+                rows = self._read(f"repos/{repo}/contributors", page=page)
+                if not isinstance(rows, list):
+                    return False
+                if any(row.get("id") == self.user_id and row.get("contributions", 0) > 0
+                       for row in rows):
+                    self.listed[repo] = True
+                    return True
+                if len(rows) < 100:
+                    break
+            self.listed[repo] = False
+        return self.listed[repo]
+
+    def _candidates(self, repo, pull):
+        # Try the original SHA first, then the commits nearest to closure. Avoid
+        # spending the entire request budget on one busy upstream.
+        closed = datetime.fromisoformat(pull["closed_at"].replace("Z", "+00:00"))
+        ranked = []
+        for row in self.commits[repo]:
+            original = row["sha"] == pull["head"]["sha"]
+            date = row["commit"]["committer"]["date"]
+            if original or date >= pull["created_at"]:
+                when = datetime.fromisoformat(date.replace("Z", "+00:00"))
+                ranked.append((not original, abs(when - closed), row["sha"]))
+        return [sha for _, _, sha in sorted(ranked)[:5]]
+
+    def check(self, entry, pull=None, files=None):
+        if entry["state"] != "closed" or not self.user_id or not self.remaining:
+            return
+        repo = entry["repo"]
+        path = f"repos/{repo}/pulls/{entry['number']}"
+        upstream = f"repos/{repo}/commits"
+        try:
+            # No sha parameter: GitHub lists commits reachable from the default
+            # branch. Looking up a PR head by SHA alone would include fork commits.
+            if repo not in self.commits:
+                rows = self._read(upstream, author=self.login)
+                self.commits[repo] = [c for c in rows if self._author(c)
+                                      and len(c["parents"]) == 1
+                                      and re.fullmatch("[0-9a-f]{40}", c["sha"])]
+            if not self.commits[repo]:
+                return
+            if pull is None:
+                pull = self._read(path)
+            if (pull["state"] != "closed" or pull["merged_at"] is not None
+                    or pull["user"]["id"] != self.user_id or pull["number"] != entry["number"]
+                    or pull["base"]["repo"]["full_name"].casefold() != repo.casefold()
+                    or pull["base"]["ref"] != pull["base"]["repo"]["default_branch"]
+                    or not 0 < pull["changed_files"] < 100):
+                return
+            if files is None:
+                files = self._read(path + "/files")
+            expected = _patch(files)
+            if not expected or len(expected) != pull["changed_files"]:
+                return
+            for sha in self._candidates(repo, pull):
+                key = (repo, sha)
+                if key in self.used:
+                    continue
+                if key not in self.patches:
+                    commit = self._read(upstream + "/" + sha)
+                    if commit["sha"] != sha or not self._author(commit):
+                        continue
+                    self.patches[key] = _patch(commit["files"])
+                if self.patches[key] == expected:
+                    # A resubmission merged under the same author's account
+                    # already counts as a merged PR, not a second adoption.
+                    related = self._read(upstream + "/" + sha + "/pulls")
+                    if (not isinstance(related, list) or len(related) >= 100
+                            or any(pr["merged_at"] and pr["user"]["id"] == self.user_id
+                                   for pr in related)):
+                        continue
+                    if not self._listed(repo):
+                        return
+                    entry["adopted_sha"] = sha
+                    self.used.add(key)
+                    return
+        except Problem as exc:
+            if str(exc).endswith((" HTTP 403", " HTTP 429")):
+                self.remaining = 0
+        except (KeyError, TypeError, AttributeError, ValueError):
+            return
+
+
 def github():
     """Collect public activity without using private repositories or account scopes."""
     import os
@@ -188,6 +321,7 @@ def github():
         except (Problem, KeyError, TypeError):
             return False
 
+    adoptions = _Adoptions(api, profile)
     prs, seen = [], set()
     for item in search("issues", external + " is:pr"):
         num = number(item["number"])
@@ -209,10 +343,13 @@ def github():
         if count > 3000:
             raise Problem("GitHub 无法完整列出超过 3000 个文件的 PR")
         files, langs = set(), set()
+        changes = []
         for change in pages(path + "/files", expected=count):
             filename = change["filename"]
             require(filename not in files)
             files.add(filename)
+            if state == "closed" and count < 100:
+                changes.append(change)
             ext = filename.rpartition(".")[2].lower() if "." in filename else ""
             if ext in extensions:
                 langs.add(extensions[ext])
@@ -221,6 +358,7 @@ def github():
                      stars=number(base["stargazers_count"]), languages=sorted(langs))
         if repo == "Syngnat/GoNavi" and num == 1802 and approved(path):
             entry["review"] = True
+        adoptions.check(entry, pull, changes)
         prs.append(entry)
     # The public display name is optional. Continue querying and linking by login.
     display_name = (profile.get("name") or "").strip() or USER
@@ -398,10 +536,19 @@ def landscape(steam):
     return "".join(parts) + "</g>"
 
 
+def pull_status(pr):
+    """Keep the GitHub state intact while displaying verified adoptions separately."""
+    sha = pr.get("adopted_sha")
+    if pr["state"] == "closed" and isinstance(sha, str) and re.fullmatch(r"[a-fA-F0-9]{40}", sha):
+        return "adopted"
+    return pr["state"]
+
+
 # Reference metric: https://github.com/Sagargupta16/oss-contributions-card-action/blob/9ddba621c1c7f5b814de06d823732e6145ceb6ff/oss_contributions_card.py#L366-L385
-def reach(rows):
-    accepted={r['repo'].casefold():r['stars'] for r in rows if r["state"]=="merged"}
-    return len(accepted),sum(accepted.values())
+def reach(rows, *, include_adopted=False):
+    accepted = {r["repo"].casefold(): r["stars"] for r in rows
+                if r["state"] == "merged" or (include_adopted and pull_status(r) == "adopted")}
+    return len(accepted), sum(accepted.values())
 
 
 font='Segoe UI, -apple-system, BlinkMacSystemFont, Arial, Microsoft YaHei, sans-serif'
@@ -519,15 +666,17 @@ def count_text(n, label):
 
 
 def pull_row(pr, index, group_size):
-    status = pr["state"].title()
+    status = pull_status(pr).title()
+    adopted = status == "Adopted"
     color, muted, bg = {
         "Merged": ("#cba4ff", "#352455", "#1c1931"),
+        "Adopted": ("#82ddfa", "#17435c", "#131f30"),
         "Open": ("#6cd7a1", "#12332e", "#141426"),
         "Closed": ("#ff979e", "#4c2339", "#191426"),
     }[status]
     owner, name = pr["repo"].split("/")
     title = clean(pr["title"])
-    desc = crop(SHORT.get(title, title), 45)
+    desc = crop(SHORT.get(title, title), 31 if adopted else 45)
     tag = f"#{pr['number']}"
     full = f"{pr['repo']} {tag} · {status} · {pr['stars']:,} stars · {title}"
     art = f'<rect width="420" height="87" fill="{bg}"/>'
@@ -537,14 +686,23 @@ def pull_row(pr, index, group_size):
     if index + 1 < group_size:
         art += line(28, 40, "M0 0v47", "#423d60", 1, 1.4)
     art += f'<circle cx="28" cy="26" r="13" fill="{muted}"/>'
-    art += line(20, 18, ICONS["Merged"] if status == "Merged" else pricon, color, .8, 1.85)
-    art += text(52, 30, crop(name, 24), 17, 650, spacing=-.25)
-    art += line(318, 17, ICONS["Stars"], "#f8c76c", .8, 1.8)
-    art += text(399, 30, f"{pr['stars']:,}", 14, 600, "#f3d399", align="end")
+    icon = ICONS["Commits"] if adopted else ICONS["Merged"] if status == "Merged" else pricon
+    art += line(20, 18, icon, color, .8, 1.85)
+    art += text(52, 30, crop(name, 22 if adopted else 24), 17, 650, spacing=-.25)
+    art += line(324 if adopted else 318, 17, ICONS["Stars"], "#f8c76c", .8, 1.8)
+    stars = f"{pr['stars']:,}"
+    art += text(399, 30, stars, min(14, 96 / len(stars)) if adopted else 14,
+                600, "#f3d399", align="end")
     art += text(52, 52, desc, 14, 430, "#d1d1e3")
     art += text(52, 73, status, 12.5, 600, color)
-    art += text(108, 73, crop(tag + "  ·  " + owner, 36), 12.5, 440, "#a7a8c4")
-    art += line(387, 62, "M0 10 10 0M1 0h9v9", "#9d9abc", 1, 1.45)
+    if adopted:
+        art += text(115, 73, crop(tag + "  ·  " + owner, 24), 12.5, 440, "#a7a8c4")
+        art += f'<rect x="324" y="49" width="82" height="27" rx="8" fill="{muted}"/>'
+        art += text(334, 67, "Commit", 12.5, 600, color)
+        art += line(388, 57, "M0 10 10 0M1 0h9v9", color, .88, 1.5)
+    else:
+        art += text(108, 73, crop(tag + "  ·  " + owner, 36), 12.5, 440, "#a7a8c4")
+        art += line(387, 62, "M0 10 10 0M1 0h9v9", "#9d9abc", 1, 1.45)
     return svg(full, art, 420, 87)
 
 
@@ -649,13 +807,16 @@ def search_link(terms, kind):
 
 def totals(gh):
     prs = gh["prs"]
-    accepted, stars = reach(prs)
+    merged, merged_stars = reach(prs)
+    accepted, accepted_stars = reach(prs, include_adopted=True)
     return dict(commits=gh["commits"], repos=len(gh["repos"]), stars=sum(gh["repos"].values()),
                 issues=gh["issues"], prs=len(prs), projects=len({p["repo"].casefold() for p in prs}),
                 merged=sum(p["state"] == "merged" for p in prs),
                 open=sum(p["state"] == "open" for p in prs),
                 closed=sum(p["state"] == "closed" for p in prs),
-                merged_projects=accepted, merged_project_stars=stars)
+                adopted=sum(pull_status(p) == "adopted" for p in prs),
+                merged_projects=merged, merged_project_stars=merged_stars,
+                accepted_projects=accepted, accepted_project_stars=accepted_stars)
 
 
 # The summary and every row share the same three 352-unit slots.
@@ -726,7 +887,8 @@ def panel_heading(col, label, metric):
     art = f'''<defs><linearGradient id="t"><stop stop-color="{PANELS[col]}"/><stop offset="1" stop-color="{TINTS[col]}"/></linearGradient></defs>
     <path fill="url(#t)" d="M0 46V14Q0 0 14 0H326Q340 0 340 14V46Z"/>'''
     art += text(16, 29, label, 15.6, 650)
-    art += text(324, 28, metric, 12.1, 600, ACCENTS[col], align="end")
+    size = min(12.1, 515 / len(metric)) if label == "PRs" else 12.1
+    art += text(324, 28, metric, size, 600, ACCENTS[col], align="end")
     return svg(f"{label} · {metric}", art, 340, 46)
 
 
@@ -784,7 +946,16 @@ def render(sid, day, gh, stats, steam, items):
         if source:
             art += embedded(source, name, 6, 0, inner, h)
         title = ET.fromstring(source)[0].text if source else " "
-        return image(name, svg(title, art, w, h), url, 46.5 if wide else 31)
+        width = 46.5 if wide else 31
+        if isinstance(url, tuple):
+            # GitHub renders each SVG as one image. Two adjacent crops give the PR
+            # and its upstream commit independent links within the same column.
+            left = 3 * w // 4
+            commit = f'<g transform="translate(-{left} 0)">{art}</g>'
+            return (image(name, svg(title, art, left, h), url[0], width * .75)
+                    + image(name + "-commit", svg("Upstream commit · " + title, commit, w-left, h),
+                            url[1], width * .25))
+        return image(name, svg(title, art, w, h), url, width)
 
     def row(entries):
         # One em mirrors the native disclosure marker. No inter-image whitespace.
@@ -801,6 +972,14 @@ def render(sid, day, gh, stats, steam, items):
     sole = next(iter(merged), "")
     label = sole+" stars" if stats["merged_projects"]==1 and len(sole)<=7 else "Repo stars"
     sub = ("PR" if len(prs)==1 else "PRs")+" across "+count_text(stats["projects"],"project")
+    pr_metric = f"{stats['merged']} merged · {stats['open']} open"
+    note_text = "Each project with a merged PR counts once."
+    if stats["adopted"]:
+        label = "Repo stars"
+        sub = ("PR" if len(prs)==1 else "PRs") + " · " + count_text(stats["projects"], "project")
+        sub += f" · {stats['adopted']:,} adopted"
+        pr_metric = f"{stats['merged']:,} merged · {stats['adopted']:,} adopted · {stats['open']:,} open"
+        note_text = "Each repo with a merged or adopted PR counts once."
     cards = [
         make_card("github", "GitHub", "#141426", "#d1afff", clean(gh.get("display_name") or "") or USER, f"Member since {joined}", [
             (ICONS["Commits"], f"{gh['commits']:,}", "Commits"),
@@ -808,7 +987,7 @@ def render(sid, day, gh, stats, steam, items):
             (ICONS["Stars"], f"{stats['stars']:,}", "Stars")]),
         make_card("prs", "External PRs", "#211826", "#ffd18b", f"{len(prs):,}", sub, [
             (ICONS["Merged"],stats["merged"],"Merged"),(pricon,stats["open"],"Open"),
-            (ICONS["Stars"],f"{stats['merged_project_stars']:,}",label)]),
+            (ICONS["Stars"],f"{stats['accepted_project_stars']:,}",label)]),
         make_card("workshop", "Steam Workshop", "#0c182b", "#83daff", f"{steam['active']:,}", "Active subscriptions", [
             (ICONS["Lifetime subs"],f"{steam['lifetime']:,}","Lifetime subs"),
             (ICONS["Favorites"],f"{steam['favorites']:,}","Favorites"),
@@ -839,18 +1018,28 @@ def render(sid, day, gh, stats, steam, items):
     personal = lead + extra_personal[:take] + [issue]
     extra_personal = extra_personal[take:]
     review = None
-    for status in ("merged","open","closed"):
-        group = sorted((pr for pr in prs if pr["state"]==status),
+    ranks = dict.fromkeys(("merged", "adopted", "open", "closed"), 0)
+    for statuses in (("merged", "adopted"), ("open",), ("closed",)):
+        group = sorted((pr for pr in prs if pull_status(pr) in statuses),
                        key=lambda pr:(-pr["stars"],pr["repo"],-pr["number"]))
+        if "adopted" in statuses and stats["adopted"]:
+            first = next(i for i, pr in enumerate(group) if pull_status(pr) == "adopted")
+            if first >= 5:
+                group.insert(4, group.pop(first))
         for i,pr in enumerate(group):
-            projects.append((f"{status}-{i+1}",pull_row(pr,i,len(group)),pr["url"]))
+            status = pull_status(pr)
+            ranks[status] += 1
+            url = pr["url"]
+            if status == "adopted":
+                url = (url, f"https://github.com/{pr['repo']}/commit/{pr['adopted_sha']}")
+            projects.append((f"{status}-{ranks[status]}",pull_row(pr,i,len(group)),url))
             if (status=="merged" and pr.get("review") and pr["repo"]=="Syngnat/GoNavi" and pr["number"]==1802):
                 review = ("review",APPROVAL,pr["url"]+"#pullrequestreview-6542688443")
     ordered = sorted(items.items(),key=lambda kv:(-kv[1]["active"],kv[0]))
     for i,(fid,item) in enumerate(ordered):
         workshop_rows.append((f"item-{i+1}",steam_row(i,item,ordered[0][1]["active"]),ITEM+fid))
     details = [("Public activity",count_text(gh["commits"],"commit")),
-               ("Pull requests",f"{stats['merged']} merged · {stats['open']} open"),
+               ("Pull requests" if len(pr_metric) <= 31 else "PRs", pr_metric),
                ("Most subscribed",f"Top 5 of {len(items)}" if len(items)>5 else count_text(len(items),"item"))]
     html.append(row([tile(key,panel_heading(i,*details[i]),None,i,46)
                      for i,key in enumerate(("activity","pulls","rank"))]))
@@ -860,8 +1049,7 @@ def render(sid, day, gh, stats, steam, items):
                          for j,col in enumerate(columns)]))
     note = panel_note(0, "Commits by repository", "Public default branches", chart)
     if not review:
-        review = ("pr-note",panel_note(1,f"{stats['merged_project_stars']:,} project stars",
-                  "Each project with a merged PR counts once."),None)
+        review = ("pr-note",panel_note(1,f"{stats['accepted_project_stars']:,} project stars", note_text),None)
     top = sum(it["active"] for _,it in ordered[:5])
     share = top/max(steam["active"],1)
     bar = '<rect x="16" y="52" width="308" height="4" rx="2" fill="#21334b"/>'
@@ -897,7 +1085,7 @@ def render(sid, day, gh, stats, steam, items):
     gallery("more-prs","More pull requests",count_text(len(projects),"PR")+" in total",projects[5:],1)
     gallery("more-repos","More GitHub activity","Public repositories",extra_personal,0)
     html += ["</details></div>", "",
-             f'<sub>Updated {day} (UTC+8) · Project stars count each repository with a merged PR once. '
+             f'<sub>Updated {day} (UTC+8) · '
              '<a href="./profile/history.json">History</a></sub>']
     return "\n".join(html), assets
 
@@ -940,8 +1128,8 @@ def run():
 | 卡片 | 公开统计 |
 | --- | --- |
 | GitHub | {stats['commits']} 次提交，{stats['repos']} 个非 Fork 仓库，{stats['stars']:,} Stars，{stats['issues']} 条外部 Issue |
-| External PRs | {stats['prs']} 条，{stats['merged']} 已合并，{stats['open']} 开放，{stats['closed']} 关闭未合并 |
-| 项目 Stars | {stats['merged_projects']} 个合并过 PR 的项目，去重后合计 {stats['merged_project_stars']:,} Stars |
+| External PRs | {stats['prs']} 条，{stats['merged']} 已合并，{stats['open']} 开放，{stats['closed']} 关闭未合并（其中 {stats['adopted']} 个补丁已采纳） |
+| 项目 Stars | {stats['accepted_projects']} 个合并 PR 或采纳补丁的项目，去重后合计 {stats['accepted_project_stars']:,} Stars |
 | Steam Workshop | {len(items)} 件公开作品，{steam['games']} 款游戏，{steam['active']:,} 当前订阅 |
 | Steam 累计 | {steam['lifetime']:,} 历史订阅，{steam['favorites']:,} 收藏，{steam['views']:,} 浏览 |
 
@@ -962,7 +1150,7 @@ def run():
     for old in cards.glob("*.svg"):
         if old.name not in assets and re.fullmatch(
                 r"(?:(?:merged|open|closed|repo|commit|item|pr)-[0-9]+|merged|open|closed|"
-                r"review|languages|distribution|show-all|pr-note|more-(?:commits|repos|prs|items)|"
+                r"adopted-[0-9]+(?:-commit)?|review|languages|distribution|show-all|pr-note|more-(?:commits|repos|prs|items)|"
                 r"empty-[0-2]-[0-4]|inset|github|prs|workshop|commits|scope|repos|activity|profile|rank|star-scope|all-prs|workshop-link|blank)\.svg", old.name):
             old.unlink()
     history.write_text(json.dumps(hist, indent=2, sort_keys=True) + "\n", encoding="utf-8")
