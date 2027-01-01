@@ -70,14 +70,14 @@
   },
   "2027-01-01": {
     "github": {
-      "accepted_project_stars": 37911,
+      "accepted_project_stars": 37917,
       "accepted_projects": 10,
       "adopted": 1,
       "closed": 1,
       "commits": 25,
       "issues": 15,
       "merged": 10,
-      "merged_project_stars": 35196,
+      "merged_project_stars": 35202,
       "merged_projects": 9,
       "open": 5,
       "projects": 15,
@@ -86,12 +86,12 @@
       "stars": 0
     },
     "steam": {
-      "active": 38070,
-      "favorites": 4729,
+      "active": 38078,
+      "favorites": 4728,
       "games": 5,
       "items": 21,
-      "lifetime": 79378,
-      "views": 108359
+      "lifetime": 79400,
+      "views": 108374
     }
   }
 }
