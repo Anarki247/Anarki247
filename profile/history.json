@@ -93,5 +93,31 @@
       "lifetime": 79400,
       "views": 108374
     }
+  },
+  "2027-01-02": {
+    "github": {
+      "accepted_project_stars": 76130,
+      "accepted_projects": 12,
+      "adopted": 1,
+      "closed": 1,
+      "commits": 27,
+      "issues": 15,
+      "merged": 12,
+      "merged_project_stars": 73413,
+      "merged_projects": 11,
+      "open": 3,
+      "projects": 15,
+      "prs": 16,
+      "repos": 2,
+      "stars": 0
+    },
+    "steam": {
+      "active": 38091,
+      "favorites": 4729,
+      "games": 5,
+      "items": 21,
+      "lifetime": 79441,
+      "views": 108406
+    }
   }
 }
